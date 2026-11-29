@@ -28,6 +28,7 @@ use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
 use PapiAI\Core\Exception\UnknownEffortException;
+use PapiAI\Core\Http\Timeouts;
 use PapiAI\Core\JobStatus;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
@@ -111,6 +112,7 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
      * @param string|null $baseUrl         Custom base URL (for Azure OpenAI or proxies)
      * @param string|null $apiVersion      API version query parameter (enables Azure mode)
      * @param Effort|null $defaultEffort   Reasoning effort when none is given per call
+     * @param Timeouts $timeouts How long to wait on the network
      */
     public function __construct(
         private readonly string $apiKey,
@@ -119,6 +121,7 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
         ?string $baseUrl = null,
         private readonly ?string $apiVersion = null,
         private readonly ?Effort $defaultEffort = null,
+        private readonly Timeouts $timeouts = new Timeouts(),
     ) {
         $this->baseUrl = rtrim($baseUrl ?? self::DEFAULT_BASE_URL, '/');
     }
@@ -846,8 +849,10 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
                 return strlen($header);
             },
         ]);
+        $this->timeouts->applyTo($ch);
 
         $response = curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
@@ -897,8 +902,10 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
                 return strlen($header);
             },
         ]);
+        $this->timeouts->applyTo($ch);
 
         $response = curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
@@ -954,8 +961,10 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
                 return strlen($data);
             },
         ]);
+        $this->timeouts->applyToStream($ch);
 
         curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
 
         yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer, $rawHeaders);
     }
@@ -1036,9 +1045,11 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
                 return strlen($header);
             },
         ]);
+        $this->timeouts->applyTo($ch);
 
         /** @var string $response */
         $response = curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
@@ -1091,8 +1102,10 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
                 return strlen($header);
             },
         ]);
+        $this->timeouts->applyTo($ch);
 
         $response = curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
