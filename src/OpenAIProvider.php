@@ -21,6 +21,7 @@ use PapiAI\Core\Contracts\NamedToolSelectableInterface;
 use PapiAI\Core\Contracts\ProviderInterface;
 use PapiAI\Core\Contracts\TextToSpeechProviderInterface;
 use PapiAI\Core\Contracts\TranscriptionProviderInterface;
+use PapiAI\Core\Contracts\TransportInterface;
 use PapiAI\Core\Contracts\VideoProviderInterface;
 use PapiAI\Core\Effort;
 use PapiAI\Core\EmbeddingResponse;
@@ -28,7 +29,11 @@ use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
 use PapiAI\Core\Exception\UnknownEffortException;
+use PapiAI\Core\Http\CurlTransport;
+use PapiAI\Core\Http\HttpRequest;
+use PapiAI\Core\Http\ProviderTransport;
 use PapiAI\Core\Http\Timeouts;
+use PapiAI\Core\Http\Upload;
 use PapiAI\Core\JobStatus;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
@@ -51,7 +56,8 @@ use RuntimeException;
  * JSON output, text embeddings, text-to-speech, and audio transcription.
  *
  * Authentication is via Bearer token (or api-key header for Azure OpenAI).
- * All HTTP is done with ext-curl directly, with no HTTP abstraction layer.
+ * All HTTP goes through core's transport,
+ * which uses ext-curl unless another is given.
  * The base URL is configurable for Azure OpenAI compatibility.
  *
  * @see https://platform.openai.com/docs/api-reference
@@ -99,6 +105,8 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
 
     private readonly string $baseUrl;
 
+    private readonly ProviderTransport $http;
+
     /**
      * Create a new OpenAI provider instance.
      *
@@ -113,6 +121,7 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
      * @param string|null $apiVersion      API version query parameter (enables Azure mode)
      * @param Effort|null $defaultEffort   Reasoning effort when none is given per call
      * @param Timeouts $timeouts How long to wait on the network
+     * @param TransportInterface|null $transport What carries the requests; a CurlTransport with those timeouts unless given
      */
     public function __construct(
         private readonly string $apiKey,
@@ -122,7 +131,9 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
         private readonly ?string $apiVersion = null,
         private readonly ?Effort $defaultEffort = null,
         private readonly Timeouts $timeouts = new Timeouts(),
+        ?TransportInterface $transport = null,
     ) {
+        $this->http = new ProviderTransport($this->getName(), $transport ?? new CurlTransport($timeouts));
         $this->baseUrl = rtrim($baseUrl ?? self::DEFAULT_BASE_URL, '/');
     }
 
@@ -786,7 +797,7 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
     }
 
     /**
-     * Parse response headers from a cURL header callback.
+     * Parse response headers given as raw text.
      *
      * @param string $rawHeaders
      *
@@ -814,7 +825,7 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
      *
      * @return array<string, mixed> The decoded JSON response
      *
-     * @throws RuntimeException        When a cURL transport error occurs
+     * @throws RuntimeException        When the request gets no answer
      * @throws ProviderException       When the API returns an error status
      * @throws AuthenticationException When the API key is invalid (401)
      * @throws RateLimitException      When rate limits are exceeded (429)
@@ -832,36 +843,17 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
     protected function request(array $payload): array
     {
         $url = $this->buildUrl($this->chatPath());
-        $ch = curl_init($url);
-
-        $rawHeaders = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => array_merge(
-                ['Content-Type: application/json'],
-                $this->getAuthHeaders(),
-            ),
-            CURLOPT_HEADERFUNCTION => function ($ch, $header) use (&$rawHeaders) {
-                $rawHeaders .= $header;
-
-                return strlen($header);
-            },
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        if ($error !== '') {
-            throw new RuntimeException("OpenAI API request failed: {$error}");
-        }
+        $answer = $this->http->send(new HttpRequest(
+            'POST',
+            $url,
+            array_merge(['Content-Type: application/json'], $this->getAuthHeaders(), ),
+            (string) json_encode($payload),
+        ));
+        $response = $answer->body;
+        $httpCode = $answer->status;
 
         $data = json_decode($response, true);
-        $this->handleErrorResponse($httpCode, $data, $this->parseResponseHeaders($rawHeaders));
+        $this->handleErrorResponse($httpCode, $data, $answer->headers());
 
         return $data;
     }
@@ -875,7 +867,7 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
      *
      * @return array<string, mixed> The decoded JSON response
      *
-     * @throws RuntimeException        When a cURL transport error occurs
+     * @throws RuntimeException        When the request gets no answer
      * @throws ProviderException       When the API returns an error status
      * @throws AuthenticationException When the API key is invalid (401)
      * @throws RateLimitException      When rate limits are exceeded (429)
@@ -885,36 +877,17 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
     protected function embeddingRequest(array $payload): array
     {
         $url = $this->buildUrl('/embeddings');
-        $ch = curl_init($url);
-
-        $rawHeaders = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => array_merge(
-                ['Content-Type: application/json'],
-                $this->getAuthHeaders(),
-            ),
-            CURLOPT_HEADERFUNCTION => function ($ch, $header) use (&$rawHeaders) {
-                $rawHeaders .= $header;
-
-                return strlen($header);
-            },
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        if ($error !== '') {
-            throw new RuntimeException("OpenAI Embeddings API request failed: {$error}");
-        }
+        $answer = $this->http->send(new HttpRequest(
+            'POST',
+            $url,
+            array_merge(['Content-Type: application/json'], $this->getAuthHeaders(), ),
+            (string) json_encode($payload),
+        ));
+        $response = $answer->body;
+        $httpCode = $answer->status;
 
         $data = json_decode($response, true);
-        $this->handleErrorResponse($httpCode, $data, $this->parseResponseHeaders($rawHeaders));
+        $this->handleErrorResponse($httpCode, $data, $answer->headers());
 
         return $data;
     }
@@ -939,43 +912,33 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
     protected function streamRequest(array $payload): Generator
     {
         $url = $this->buildUrl($this->chatPath());
-        $ch = curl_init($url);
+        $stream = $this->http->stream(new HttpRequest(
+            'POST',
+            $url,
+            array_merge(['Content-Type: application/json'], $this->getAuthHeaders(), ),
+            (string) json_encode($payload),
+        ));
 
-        $buffer = '';
-        $rawHeaders = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_HTTPHEADER => array_merge(
-                ['Content-Type: application/json'],
-                $this->getAuthHeaders(),
-            ),
-            CURLOPT_HEADERFUNCTION => function ($ch, $header) use (&$rawHeaders) {
-                $rawHeaders .= $header;
+        if ($stream->status >= 400) {
+            yield from $this->eventsIn($stream->status, '', $stream->body(), $stream->headers());
 
-                return strlen($header);
-            },
-            CURLOPT_WRITEFUNCTION => function ($ch, $data) use (&$buffer) {
-                $buffer .= $data;
+            return;
+        }
 
-                return strlen($data);
-            },
-        ]);
-        $this->timeouts->applyToStream($ch);
-
-        curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-
-        yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer, $rawHeaders);
+        foreach ($stream->lines() as $line) {
+            yield from $this->eventsIn($stream->status, '', $line, $stream->headers());
+        }
     }
 
     /**
      * The events of a streamed response, or the failure that came in their place: a request
      * that never reached the API, or one it refused.
      *
+     * @param string $transportError Deprecated: the transport reports a request that got no answer, so nothing is passed here
+     *
      * @return Generator<int, array<array-key, mixed>>
      */
-    protected function eventsIn(int $httpCode, string $transportError, string $body, string $rawHeaders = ''): Generator
+    protected function eventsIn(int $httpCode, string $transportError, string $body, string|array $headers = ''): Generator
     {
         if ($transportError !== '') {
             throw new RuntimeException("OpenAI API request failed: {$transportError}");
@@ -983,7 +946,7 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
 
         if ($httpCode >= 400) {
             $refusal = json_decode($body, true);
-            $this->handleErrorResponse($httpCode, is_array($refusal) ? $refusal : null, $this->parseResponseHeaders($rawHeaders));
+            $this->handleErrorResponse($httpCode, is_array($refusal) ? $refusal : null, is_array($headers) ? $headers : $this->parseResponseHeaders($headers));
         }
 
         foreach (explode("\n", $body) as $line) {
@@ -1018,7 +981,7 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
      *
      * @return string Raw audio bytes in the requested format
      *
-     * @throws RuntimeException        When a cURL transport error occurs
+     * @throws RuntimeException        When the request gets no answer
      * @throws ProviderException       When the API returns an error status
      * @throws AuthenticationException When the API key is invalid (401)
      * @throws RateLimitException      When rate limits are exceeded (429)
@@ -1028,38 +991,18 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
     protected function audioRequest(array $payload): string
     {
         $url = $this->buildUrl('/audio/speech');
-        $ch = curl_init($url);
-
-        $rawHeaders = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => array_merge(
-                ['Content-Type: application/json'],
-                $this->getAuthHeaders(),
-            ),
-            CURLOPT_HEADERFUNCTION => function ($ch, $header) use (&$rawHeaders) {
-                $rawHeaders .= $header;
-
-                return strlen($header);
-            },
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        /** @var string $response */
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        if ($error !== '') {
-            throw new RuntimeException("OpenAI Audio API request failed: {$error}");
-        }
+        $answer = $this->http->send(new HttpRequest(
+            'POST',
+            $url,
+            array_merge(['Content-Type: application/json'], $this->getAuthHeaders(), ),
+            (string) json_encode($payload),
+        ));
+        $response = $answer->body;
+        $httpCode = $answer->status;
 
         if ($httpCode >= 400) {
             $data = json_decode($response, true);
-            $this->handleErrorResponse($httpCode, $data, $this->parseResponseHeaders($rawHeaders));
+            $this->handleErrorResponse($httpCode, $data, $answer->headers());
         }
 
         return $response;
@@ -1068,7 +1011,7 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
     /**
      * Send a multipart form request to the Audio Transcriptions endpoint.
      *
-     * Attaches the audio file via CURLFile and sends additional fields
+     * Attaches the audio file as an upload and sends additional fields
      * as form data. Protected to allow test doubles to override HTTP transport.
      *
      * @param string               $audioPath Filesystem path to the audio file
@@ -1076,7 +1019,7 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
      *
      * @return array<string, mixed> The decoded JSON response with transcription data
      *
-     * @throws RuntimeException        When a cURL transport error occurs
+     * @throws RuntimeException        When the request gets no answer
      * @throws ProviderException       When the API returns an error status
      * @throws AuthenticationException When the API key is invalid (401)
      * @throws RateLimitException      When rate limits are exceeded (429)
@@ -1086,35 +1029,13 @@ class OpenAIProvider implements ProviderInterface, EmbeddingProviderInterface, T
     protected function transcriptionRequest(string $audioPath, array $fields): array
     {
         $url = $this->buildUrl('/audio/transcriptions');
-        $ch = curl_init($url);
-
-        $fields['file'] = new \CURLFile($audioPath);
-
-        $rawHeaders = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => $fields,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => $this->getAuthHeaders(),
-            CURLOPT_HEADERFUNCTION => function ($ch, $header) use (&$rawHeaders) {
-                $rawHeaders .= $header;
-
-                return strlen($header);
-            },
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        if ($error !== '') {
-            throw new RuntimeException("OpenAI Transcription API request failed: {$error}");
-        }
+        $fields['file'] = new Upload($audioPath);
+        $answer = $this->http->send(new HttpRequest('POST', $url, $this->getAuthHeaders(), $fields));
+        $response = $answer->body;
+        $httpCode = $answer->status;
 
         $data = json_decode($response, true);
-        $this->handleErrorResponse($httpCode, $data, $this->parseResponseHeaders($rawHeaders));
+        $this->handleErrorResponse($httpCode, $data, $answer->headers());
 
         return $data;
     }
