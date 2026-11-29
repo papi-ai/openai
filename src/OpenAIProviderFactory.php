@@ -43,6 +43,7 @@ final class OpenAIProviderFactory extends AbstractProviderFactory
             new Setting('base_url', false, 'API root, for a proxy or an OpenAI-compatible server'),
             new Setting('api_version', false, 'Azure API version, which switches the provider to Azure'),
             new Setting('effort', false, 'Default reasoning effort, used when a request sets none'),
+            ...$this->timeoutSettings(),
         ];
     }
 
@@ -55,6 +56,7 @@ final class OpenAIProviderFactory extends AbstractProviderFactory
             'baseUrl' => $values->stringOrNull('base_url'),
             'apiVersion' => $values->stringOrNull('api_version'),
             'defaultEffort' => $values->effort(),
+            'timeouts' => $values->timeouts(),
         ]));
     }
 }
